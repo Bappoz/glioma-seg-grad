@@ -1,5 +1,8 @@
 # Glioma: Segmentação de Sub-regiões + Graduação (SAM 2 / MedSAM + Atenção + LoRA)
 
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Bappoz/glioma-seg-grad/blob/main/notebooks/colab_glioma.ipynb)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Projeto final de Visão Computacional Avançada — FCTE/UnB.
 Pipeline modular em PyTorch de **duas etapas acopladas**: **(A) segmenta** as
 sub-regiões do tumor (necrose/NCR, edema/ED, tumor ativo/ET) e **(B) gradua** a
@@ -8,7 +11,139 @@ explicitamente da segmentação — o projeto **não é** um classificador de im
 
 > **Comece por aqui:** abra `notebooks/colab_glioma.ipynb` no Colab (T4). Ele roda
 > ponta-a-ponta em dados **sintéticos** (sem download) e, com uma flag, treina no
-> **BraTS real**. Todas as figuras/tabelas do relatório saem de lá.
+> **BraTS real**. Todas as figuras/tabelas do relatório saem de lá — o notebook
+> aqui vai **sem saídas**; as execuções reais estão exportadas em
+> [`results/`](results/) (PDF) e resumidas em [Resultados](#resultados-brats-2020--execução-real-na-t4).
+
+## Resultados (BraTS 2020 · execução real na T4)
+
+369 pacientes (293 HGG · 76 LGG), 32 fatias por caso → 9 453 fatias de treino e
+2 333 de validação, **split por paciente** estratificado por grau, 30 épocas.
+Métricas completas em [`results/`](results/): `metrics_sam2.json`,
+`metrics_stub.json` e os dois relatórios em PDF exportados do Colab.
+
+### Comparação controlada: só o encoder muda
+
+O mesmo pipeline foi treinado **duas vezes**, com split, perdas, épocas e
+augmentation idênticos, trocando apenas o encoder: `sam2` (Hiera pré-treinado,
+congelado + LoRA, 3,16 M de parâmetros treináveis) contra `stub` (mesma
+arquitetura, **pesos aleatórios**, 2,38 M treináveis). Qualquer diferença isola o
+efeito do pré-treinamento.
+
+![Comparação controlada stub × sam2](results/figures/comparacao_stub_sam2.png)
+
+| Validação | stub (controle) | sam2 | Δ |
+|---|---|---|---|
+| Dice WT | 0,867 | **0,888** | +0,021 |
+| Dice TC | 0,740 | **0,797** | +0,057 |
+| Dice ET | 0,683 | **0,754** | +0,071 |
+| **Dice médio** | 0,763 | **0,813** | **+0,050** |
+| HD95 WT / TC / ET (px) | 12,66 / 9,48 / 5,60 | **9,28 / 4,49 / 3,15** | — |
+| Grau: accuracy | 0,895 | 0,891 | −0,004 |
+| Grau: balanced acc. | **0,855** | 0,822 | −0,033 |
+| **Grau: AUC** | **0,874** | 0,821 | **−0,054** |
+| Grau: ECE / Brier | 0,046 / 0,093 | **0,027** / 0,102 | — |
+
+**Segmentação: o pré-treino vence**, e o ganho cresce nas sub-regiões difíceis
+(+0,071 no tumor ativo, +0,057 no núcleo) — exatamente onde os priors de borda do
+SAM 2 deveriam ajudar. O HD95 cai em todas as sub-regiões: as bordas ficam melhores,
+não só a sobreposição de área.
+
+**Graduação: o encoder aleatório venceu** em AUC (0,874 × 0,821). O resultado é
+contraintuitivo o bastante para merecer investigação em vez de omissão.
+
+### Por que o encoder aleatório "venceu" na graduação
+
+Olhando a validação época a época do run `sam2`, a AUC de grau atinge **0,956 na
+época 4** e decai enquanto o Dice ainda sobe. O checkpoint é salvo por
+`dice_mean` — na época 20, quando a AUC de grau já caiu para 0,848.
+
+![AUC de grau por época](results/figures/auc_grau_por_epoca_sam2.png)
+
+Ou seja: **não é o encoder aleatório generalizando melhor — é seleção de
+checkpoint mono-objetivo** descartando o melhor modelo de graduação. A correção
+natural é um critério multi-objetivo (Dice + AUC) ou um warmup dedicado para a
+cabeça de graduação. Como o run `stub` foi retomado de um checkpoint de época 27,
+os dois modelos não param no mesmo ponto da curva — mais um motivo para a
+comparação de graduação, isolada, não ser conclusiva.
+
+### A geometria do tumor já carrega quase todo o sinal de grau
+
+A partir da máscara predita são extraídos biomarcadores volumétricos, e um
+classificador logístico transparente com **três** deles (`vol_ET`, `ratio_ET_TC`,
+`vol_TC`) é comparado à cabeça neural:
+
+| Run | Logístico (3 biomarcadores, CV) | Cabeça neural | Δ |
+|---|---|---|---|
+| stub | **0,930** | 0,874 | +0,056 |
+| sam2 | **0,875** | 0,821 | +0,054 |
+
+O baseline interpretável supera a cabeça neural **nos dois encoders**, com margem
+quase igual. O volume de ET sozinho já dá AUC 0,89–0,91. É um resultado
+desconfortável e reportado como tal: a decisão de grau depende muito mais da
+geometria da lesão segmentada do que do que o masked-attention pooling agrega
+por cima dela.
+
+![Poder discriminativo dos biomarcadores](results/figures/biomarcadores_sam2.png)
+
+### Segmentação em detalhe (run `sam2`)
+
+| Sub-região | Dice | IoU | Sens | Spec | HD95 (px) |
+|---|---|---|---|---|---|
+| WT | 0,888 | 0,819 | 0,934 | 0,995 | 9,28 |
+| TC | 0,797 | 0,726 | 0,832 | 0,998 | 4,49 |
+| ET | 0,754 | 0,666 | 0,811 | 0,998 | 3,15 |
+| **média** | **0,813** | | | | |
+
+![Resultado qualitativo](results/figures/qualitativo_sam2.png)
+
+Da esquerda para a direita: FLAIR, ground truth, predição e mapa de erro
+(magenta = falso positivo, ciano = falso negativo).
+
+### Calibração, incerteza e explicabilidade
+
+<p align="center">
+  <img src="results/figures/roc_grau_sam2.png" width="45%">
+  <img src="results/figures/calibracao_sam2.png" width="45%">
+</p>
+
+ECE 0,027 e Brier 0,102 no run `sam2`: as probabilidades de grau são honestas o
+suficiente para apoio à decisão — importa mais aqui do que acurácia bruta, porque
+uma predição errada **e** confiante é pior que uma predição errada já incerta.
+
+MC-Dropout com 15 passagens: 6 camadas de dropout ativas, desvio entre passagens
+de 0,0011 (segmentação) e 0,0307 (grau) — incerteza baixa **com** std > 0, isto é,
+confiança real do modelo e não dropout inerte.
+
+![Incerteza](results/figures/incerteza_sam2.png)
+![Explicabilidade](results/figures/explicabilidade_sam2.png)
+
+### Ablação (6 épocas)
+
+![Ablação](results/figures/ablacao_sam2.png)
+
+Atenção ao escopo: as três variantes (`unet`, `stub_frozen`, `stub_lora`) usam o
+encoder **stub** — a ablação isola arquitetura e adaptação LoRA, **não** o efeito
+do pré-treinamento (esse papel é da comparação controlada acima). Com apenas 6
+épocas a U-Net do zero ainda lidera o Dice; a ablação não deve ser lida como
+veredito sobre a arquitetura final.
+
+### Limitações declaradas
+
+- **Métricas de graduação por fatia.** O grau é rótulo do paciente, mas o loader
+  entrega fatias: a AUC acima é calculada sobre 2 333 fatias de ~73 pacientes de
+  validação. Não há vazamento (o split é por paciente), mas o **n efetivo é o
+  número de pacientes** e o intervalo de confiança é bem mais largo do que o
+  número de fatias sugere. Use `grade_scores_by_patient()`
+  (`src/metrics.py`) para reportar os dois níveis.
+- **Uma execução por encoder, seed única, sem validação cruzada.** O Δ de Dice
+  (+0,050) é consistente em todas as sub-regiões; o Δ de AUC (−0,054), medido uma
+  única vez e com a ressalva de checkpoint acima, **não** sustenta conclusão sobre
+  capacidade de generalização.
+- **Procedência dos dados:** mirror de terceiros no Kaggle (`awsaf49/brats20-…`),
+  com o grau real vindo de `name_mapping.csv`.
+- Trabalho acadêmico sobre dataset público — **não é dispositivo médico** nem foi
+  validado clinicamente.
 
 ## Arquitetura (dois estágios acoplados)
 
@@ -42,14 +177,14 @@ adaptadores (poucos MB).
 | `src/models.py` | Encoder SAM2 (+skips multi-escala), Attention U-Net, graduação guiada por máscara + geometria |
 | `src/lora.py` | Injeção/merge de LoRA, checkpoint leve |
 | `src/losses.py` | Dice, **Focal-Tversky**, CE/Focal, multi-tarefa (+label smoothing) |
-| `src/metrics.py` | Dice/IoU/Sens/Spec/**HD95**, ROC/AUC, **ECE/Brier/reliability**, F1/confusão |
+| `src/metrics.py` | Dice/IoU/Sens/Spec/**HD95**, ROC/AUC, **ECE/Brier/reliability**, F1/confusão, **agregação por paciente** (`grade_scores_by_patient`) |
 | `src/train.py` | Trainer: AMP, warmup+cosine, grad clip, acumulação, early stopping, AUC/época |
 | `src/biomarkers.py` | **Biomarcadores tumorais** (volumes, razões) → classificador interpretável seg→grau |
 | `src/uncertainty.py` | **MC-Dropout** (incerteza epistêmica) + **TTA** |
 | `src/explain.py` | **Explicabilidade** da graduação (atenção intrínseca + saliência por oclusão) |
 | `src/baseline.py` | U-Net do zero + **harness de ablação** |
 | `src/viz.py` | Figuras do relatório (curvas, ROC, HD95, incerteza, calibração, biomarcadores, ablação, qualitativo) |
-| `tests/` | 25 testes em CPU com NIfTI mock (`pytest tests/`) |
+| `tests/` | 33 testes em CPU com NIfTI mock (`pytest tests/`) |
 
 ## Uso rápido (Colab T4)
 
@@ -149,5 +284,5 @@ cfg = TrainConfig(backbone="sam2", sam2_cfg="sam2_hiera_t.yaml",
 ## Testes
 
 ```bash
-pytest tests/ -q       # 25 testes, CPU, ~4s (NIfTI mock + sintético)
+pytest tests/ -q       # 33 testes, CPU, ~9s (NIfTI mock + sintético)
 ```

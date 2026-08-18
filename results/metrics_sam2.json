@@ -1,0 +1,21 @@
+{
+  "_fonte": "results/result-sam2-alone.pdf (execução no Colab T4, notebook glioma-sam2-copia)",
+  "backbone": "sam2",
+  "epochs": 30,
+  "checkpoint_epoch": 20,
+  "trainable_params_M": 3.16,
+  "n_val_slices": 2333,
+  "dice_WT": 0.888, "dice_TC": 0.797, "dice_ET": 0.754, "dice_mean": 0.813,
+  "iou_WT": 0.819, "iou_TC": 0.726, "iou_ET": 0.666,
+  "sens_WT": 0.934, "sens_TC": 0.832, "sens_ET": 0.811,
+  "spec_WT": 0.995, "spec_TC": 0.998, "spec_ET": 0.998,
+  "hd95_WT": 9.28, "hd95_TC": 4.49, "hd95_ET": 3.15,
+  "grade_acc": 0.891, "grade_bal_acc": 0.822,
+  "grade_sens": 0.940, "grade_spec": 0.704,
+  "grade_auc": 0.821, "grade_f1_macro": 0.829,
+  "grade_confusion": [[338, 142], [112, 1741]],
+  "grade_ece": 0.027, "grade_brier": 0.102,
+  "biomarkers_logreg_cv_auc": 0.875,
+  "biomarkers_top_univariate_auc": {"vol_ET": 0.89, "ratio_ET_TC": 0.82, "frac_NCR_TC": 0.82},
+  "mc_dropout": {"passes": 15, "active_dropout_layers": 6, "std_seg": 0.00109, "std_grade": 0.03070}
+}
