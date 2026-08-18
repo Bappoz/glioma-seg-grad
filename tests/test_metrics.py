@@ -7,7 +7,8 @@ import torch
 
 from src.metrics import (seg_scores, seg_scores_hd95, grade_roc_auc,
                          expected_calibration_error, brier_score, grade_report,
-                         reliability_bins)
+                         reliability_bins, aggregate_grade_by_patient,
+                         grade_scores_by_patient)
 
 
 def test_seg_scores_and_hd95():
@@ -40,6 +41,53 @@ def test_roc_auc_separable():
     logits = torch.tensor([[3., -3.]] * 3 + [[-3., 3.]] * 3)
     roc = grade_roc_auc(logits, y)
     assert roc["auc"] > 0.99
+
+
+def _slice_logits(pairs):
+    """pairs: [(case_id, grau, p_HGG)] -> (logits, target, case_ids) por fatia."""
+    ids = [c for c, _, _ in pairs]
+    y = torch.tensor([g for _, g, _ in pairs])
+    p = torch.tensor([q for _, _, q in pairs]).clamp(1e-6, 1 - 1e-6)
+    logits = torch.stack([torch.log(1 - p), torch.log(p)], 1)
+    return logits, y, ids
+
+
+def test_aggregate_grade_by_patient_colapsa_fatias():
+    # 3 fatias do paciente A (HGG) + 2 do B (LGG); A tem uma fatia discordante
+    logits, y, ids = _slice_logits([("A", 1, 0.9), ("A", 1, 0.8), ("A", 1, 0.1),
+                                    ("B", 0, 0.2), ("B", 0, 0.1)])
+    lg, yp, cid = aggregate_grade_by_patient(logits, y, ids, reduce="mean")
+    assert cid == ["A", "B"] and lg.shape == (2, 2)
+    assert yp.tolist() == [1, 0]
+    probs = torch.softmax(lg, 1)
+    assert probs.sum(1).allclose(torch.ones(2), atol=1e-5)   # pseudo-logit = log p
+    assert abs(probs[0, 1].item() - 0.6) < 1e-4              # média (0.9+0.8+0.1)/3
+    # "max" olha a fatia mais convincente; "vote" conta maiorias (2 de 3 em A)
+    assert abs(torch.softmax(aggregate_grade_by_patient(
+        logits, y, ids, reduce="max")[0], 1)[0, 1].item() - 0.9 / (0.9 + 0.9)) < 1e-4
+    assert abs(torch.softmax(aggregate_grade_by_patient(
+        logits, y, ids, reduce="vote")[0], 1)[0, 1].item() - 2 / 3) < 1e-4
+
+
+def test_aggregate_rejeita_grau_divergente_no_mesmo_paciente():
+    logits, y, ids = _slice_logits([("A", 1, 0.9), ("A", 0, 0.8)])
+    try:
+        aggregate_grade_by_patient(logits, y, ids)
+        assert False, "grau divergente dentro do paciente deve estourar"
+    except ValueError as e:
+        assert "A" in str(e)
+
+
+def test_grade_scores_by_patient_expoe_n_efetivo():
+    # 4 pacientes x 8 fatias: o n da graduação é 4, não 32
+    pairs = []
+    for i, (grade, p) in enumerate([(1, 0.9), (1, 0.8), (0, 0.2), (0, 0.1)]):
+        pairs += [(f"P{i}", grade, p)] * 8
+    logits, y, ids = _slice_logits(pairs)
+    m = grade_scores_by_patient(logits, y, ids)
+    assert m["n_slices"] == 32 and m["n_patients"] == 4
+    assert m["grade_acc"] == 1.0 and m["grade_auc"] > 0.99
+    assert 0.0 <= m["grade_ece"] <= 1.0 and 0.0 <= m["grade_brier"] <= 1.0
 
 
 if __name__ == "__main__":

@@ -11,6 +11,9 @@ Segmentação (por sub-região clínica BraTS: WT, TC, ET):
 
 Graduação:
     - Accuracy, Sensibilidade, Especificidade, e AUC (via sklearn se disponível)
+    - Calibração: ECE, Brier, reliability bins
+    - Nível de PACIENTE (`grade_scores_by_patient`): o grau é rótulo do paciente,
+      não da fatia — medir sobre fatias infla o n efetivo. Reporte os dois.
 
 As sub-regiões são derivadas dos rótulos contíguos {0=fundo,1=NCR,2=ED,3=ET}:
     WT = {1,2,3} | TC = {1,3} | ET = {3}
@@ -254,6 +257,81 @@ def grade_report(logits: torch.Tensor, target: torch.Tensor) -> Dict[str, float]
         out["confusion"] = confusion_matrix(y, pred).tolist()
     except ImportError:
         out["error"] = "instale scikit-learn"
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Agregação por paciente (o grau é um rótulo do PACIENTE, não da fatia)
+# ---------------------------------------------------------------------------
+# O loader entrega fatias, então `grade_scores`/`grade_roc_auc` calculados
+# direto sobre o batch medem desempenho POR FATIA: as ~32 fatias de um mesmo
+# paciente entram como 32 observações independentes. O split é por paciente
+# (não há vazamento treino/val), mas o n efetivo da graduação é o número de
+# PACIENTES — reportar AUC sobre milhares de fatias sugere uma precisão
+# estatística que o experimento não tem. Estas funções agregam antes de medir.
+@torch.no_grad()
+def aggregate_grade_by_patient(logits: torch.Tensor, target: torch.Tensor,
+                               case_ids, reduce: str = "mean"):
+    """Colapsa predições de grau por fatia em uma predição por paciente.
+
+    logits [N,K] · target [N] · case_ids: sequência de N identificadores.
+    `reduce`:
+      - "mean" — média das probabilidades das fatias (padrão; o mais estável);
+      - "max"  — maior p(HGG) entre as fatias (leitura sensível: basta uma
+                 fatia convincente de alto grau para o paciente ser HGG);
+      - "vote" — fração de fatias que votam em cada classe (voto majoritário).
+
+    Retorna (logits_pac [P,K], target_pac [P], ids [P]). O primeiro é um
+    pseudo-logit `log(p)`: `softmax(log p) == p`, então todo o resto do módulo
+    (grade_scores, grade_roc_auc, ECE, Brier, grade_report) funciona sem
+    alteração sobre a saída agregada.
+    """
+    if reduce not in ("mean", "max", "vote"):
+        raise ValueError(f"reduce inválido: {reduce!r} (use mean/max/vote)")
+    case_ids = [str(c) for c in case_ids]
+    if not (len(case_ids) == logits.shape[0] == target.shape[0]):
+        raise ValueError("logits, target e case_ids precisam ter o mesmo N")
+
+    probs = torch.softmax(logits.float().cpu(), dim=1)
+    target = target.cpu()
+    ids, rows, ys = [], [], []
+    for cid in dict.fromkeys(case_ids):                 # preserva a ordem
+        m = torch.tensor([c == cid for c in case_ids])
+        y = target[m].unique()
+        if y.numel() != 1:
+            # grau é constante dentro do paciente por convenção; divergir aqui
+            # é bug de ingestão (rótulo por fatia), não algo a mediar na média
+            raise ValueError(f"paciente {cid} tem graus divergentes: {y.tolist()}")
+        p = probs[m]
+        if reduce == "mean":
+            agg = p.mean(0)
+        elif reduce == "max":
+            agg = p.max(0).values
+        else:
+            votes = torch.bincount(p.argmax(1), minlength=p.shape[1]).float()
+            agg = votes / votes.sum()
+        ids.append(cid); ys.append(int(y.item()))
+        rows.append(agg / agg.sum().clamp_min(1e-12))
+    pseudo_logits = torch.log(torch.stack(rows).clamp_min(1e-12))
+    return pseudo_logits, torch.tensor(ys, dtype=target.dtype), ids
+
+
+@torch.no_grad()
+def grade_scores_by_patient(logits: torch.Tensor, target: torch.Tensor,
+                            case_ids, reduce: str = "mean") -> Dict[str, float]:
+    """Bloco completo de métricas de graduação em nível de PACIENTE.
+
+    Mesmas métricas de `grade_scores` + AUC/ECE/Brier, com `n_slices` e
+    `n_patients` explícitos para deixar o n efetivo visível no relatório.
+    Reporte junto com a versão por fatia — a diferença entre as duas é
+    informação, não ruído."""
+    lg, y, ids = aggregate_grade_by_patient(logits, target, case_ids, reduce)
+    out: Dict[str, float] = {"n_slices": int(logits.shape[0]),
+                             "n_patients": len(ids), "reduce": reduce}
+    out.update(grade_scores(lg, y))
+    out["grade_auc"] = grade_roc_auc(lg, y)["auc"]
+    out["grade_ece"] = expected_calibration_error(lg, y)
+    out["grade_brier"] = brier_score(lg, y)
     return out
 
 
