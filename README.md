@@ -61,9 +61,10 @@ Olhando a validação época a época do run `sam2`, a AUC de grau atinge **0,95
 ![AUC de grau por época](results/figures/auc_grau_por_epoca_sam2.png)
 
 Ou seja: **não é o encoder aleatório generalizando melhor — é seleção de
-checkpoint mono-objetivo** descartando o melhor modelo de graduação. A correção
-natural é um critério multi-objetivo (Dice + AUC) ou um warmup dedicado para a
-cabeça de graduação. Como o run `stub` foi retomado de um checkpoint de época 27,
+checkpoint mono-objetivo** descartando o melhor modelo de graduação. O treino agora
+guarda os dois: `best.pt` (melhor Dice) e `best_grade.pt` (melhor AUC de grau, por
+paciente quando o loader informa o caso). Os números desta página são **anteriores**
+a essa mudança e ainda não foram refeitos na GPU. Como o run `stub` foi retomado de um checkpoint de época 27,
 os dois modelos não param no mesmo ponto da curva — mais um motivo para a
 comparação de graduação, isolada, não ser conclusiva.
 
@@ -184,7 +185,7 @@ adaptadores (poucos MB).
 | `src/explain.py` | **Explicabilidade** da graduação (atenção intrínseca + saliência por oclusão) |
 | `src/baseline.py` | U-Net do zero + **harness de ablação** |
 | `src/viz.py` | Figuras do relatório (curvas, ROC, HD95, incerteza, calibração, biomarcadores, ablação, qualitativo) |
-| `tests/` | 33 testes em CPU com NIfTI mock (`pytest tests/`) |
+| `tests/` | 36 testes em CPU com NIfTI mock (`pytest tests/`) |
 
 ## Uso rápido (Colab T4)
 
@@ -284,5 +285,5 @@ cfg = TrainConfig(backbone="sam2", sam2_cfg="sam2_hiera_t.yaml",
 ## Testes
 
 ```bash
-pytest tests/ -q       # 33 testes, CPU, ~9s (NIfTI mock + sintético)
+pytest tests/ -q       # 36 testes, CPU, ~9s (NIfTI mock + sintético)
 ```
