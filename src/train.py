@@ -9,7 +9,8 @@ Recursos:
     - gradient clipping e acumulação de gradiente (batch efetivo maior na T4)
     - early stopping por paciência (melhor dice_mean de validação)
     - AUC de graduação por época (acumulada no loader de validação)
-    - checkpoint completo (best.pt) + checkpoint LoRA leve (lora.pt, poucos MB)
+    - dois checkpoints: best.pt (melhor Dice médio) e best_grade.pt (melhor AUC de
+      grau, por paciente quando o loader informa o caso) + lora.pt leve
 
 Uso no Colab:
     from src.train import Trainer, TrainConfig
@@ -36,7 +37,8 @@ except Exception:                                    # PyTorch < 2.3
 
 from .models import build_model
 from .losses import MultiTaskLoss
-from .metrics import seg_scores, grade_scores, grade_roc_auc, MetricTracker
+from .metrics import (seg_scores, grade_scores, grade_roc_auc,
+                      grade_scores_by_patient, MetricTracker)
 
 
 @dataclass
@@ -119,6 +121,8 @@ class Trainer:
         self.history: Dict[str, List] = {"train": [], "val": []}
         self.best = -1.0
         self.best_epoch = 0
+        self.best_grade = -1.0
+        self.best_grade_epoch = 0
 
     def _lr_lambda(self, epoch: int) -> float:
         """Warmup linear -> cosine annealing até min_lr_ratio."""
@@ -132,7 +136,7 @@ class Trainer:
     def _run_epoch(self, loader, train: bool):
         self.model.train(train)
         tracker = MetricTracker()
-        grade_logits_all, grade_tgt_all = [], []
+        grade_logits_all, grade_tgt_all, cases = [], [], []
         self.opt.zero_grad(set_to_none=True)
         for step, batch in enumerate(loader):
             img = batch["image"].to(self.device, non_blocking=True)
@@ -163,12 +167,16 @@ class Trainer:
                 if not train:
                     grade_logits_all.append(out["grade_logits"].float().cpu())
                     grade_tgt_all.append(grade.cpu())
+                    cases.extend(batch.get("case_id", []))
             tracker.update(m, batch=img.size(0))
 
         avg = tracker.average()
         if not train and grade_logits_all:
-            roc = grade_roc_auc(torch.cat(grade_logits_all), torch.cat(grade_tgt_all))
-            avg["grade_auc"] = roc.get("auc", float("nan"))
+            logits, target = torch.cat(grade_logits_all), torch.cat(grade_tgt_all)
+            avg["grade_auc"] = grade_roc_auc(logits, target).get("auc", float("nan"))
+            if len(cases) == len(target):
+                avg["grade_auc_patient"] = grade_scores_by_patient(
+                    logits, target, cases)["grade_auc"]
         return avg
 
     def _maybe_auto_grade_weight(self, train_dl):
@@ -208,6 +216,12 @@ class Trainer:
                   f"lr {self.opt.param_groups[0]['lr']:.2e} | {time.time()-t0:.0f}s")
 
             self._save_history()
+            # O grau atinge o pico em outra época que não a do Dice; escolher só por
+            # Dice descartaria o melhor modelo de graduação. NaN nunca é maior.
+            grade = va.get("grade_auc_patient", auc)
+            if grade > self.best_grade:
+                self.best_grade, self.best_grade_epoch = grade, ep
+                self._save_ckpt("best_grade.pt", ep, va)
             if va["dice_mean"] > self.best:
                 self.best, self.best_epoch = va["dice_mean"], ep
                 self._save_ckpt("best.pt", ep, va)
